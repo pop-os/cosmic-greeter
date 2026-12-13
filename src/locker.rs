@@ -353,8 +353,12 @@ impl App {
                 status_row = status_row.push(
                     iced::widget::row![
                         power_icon.clone(),
-                        widget::text(format!("{:.0}%", power_percent)),
+                        widget::text(format!("{:.0}%", power_percent))
+                            //same height as libcosmic default icons height
+                            .height(Length::Fixed(16.0))
+                            .align_y(Alignment::Center),
                     ]
+                    .spacing(4.0)
                     .align_y(Alignment::Center),
                 );
             }
