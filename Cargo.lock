@@ -1292,6 +1292,7 @@ dependencies = [
  "pwd",
  "ron",
  "rust-embed",
+ "rustix 1.1.6",
  "shlex",
  "timedate1-zbus",
  "tokio",
