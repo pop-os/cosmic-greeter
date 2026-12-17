@@ -1061,6 +1061,7 @@ impl cosmic::Application for App {
                 SessionLockEvent::Unlocked => {
                     tracing::info!("session unlocked");
                     self.state = State::Unlocked;
+                    self.common.prompt_opt = None;
 
                     let mut commands = Vec::new();
                     for surface_id in self.common.surface_ids.values() {
@@ -1184,6 +1185,7 @@ impl cosmic::Application for App {
                         self.value_tx_opt = None;
                         // Stop authenticating
                         self.authenticating = false;
+                        self.common.prompt_opt = None;
 
                         // Try to delete lockfile when unlocking
                         if let Some(ref lockfile) = self.flags.lockfile_opt
