@@ -16,7 +16,7 @@ restart-timeout =
         [0] 立即
         [1] 在 1 秒后
        *[other] 在 { $seconds } 秒后
-    } 自动重启
+    } 自动重启。
 session = 会话
 shutdown = 关机
 shutdown-now = 立即关机？
