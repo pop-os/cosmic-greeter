@@ -532,8 +532,11 @@ impl App {
                 status_row = status_row.push(
                     iced::widget::row![
                         power_icon.clone(),
-                        widget::text(format!("{:.0}%", power_percent)),
+                        widget::text(format!("{:.0}%", power_percent))
+                            .line_height(iced::widget::text::LineHeight::Relative(1.0))
+                            .align_y(Alignment::Center),
                     ]
+                    .spacing(4.0)
                     .align_y(Alignment::Center),
                 );
             }
