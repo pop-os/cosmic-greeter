@@ -36,3 +36,13 @@ auth-error-credentials = Incorrect password. Please check your keyboard layout a
 auth-error-denied = Access denied.
 auth-error-maxtries = Too many failed authentication attempts.
 auth-error-account = Account is unavailable or disabled.
+
+# Fingerprint unlock
+fingerprint-prompt = Use fingerprint or password
+fingerprint-no-match =
+  { $remaining ->
+    [1] Not recognized (1 try left)
+    *[other] Not recognized ({ $remaining } tries left)
+  }
+fingerprint-retry = Try scanning again
+fingerprint-locked-out = Enter password to unlock
