@@ -1312,6 +1312,7 @@ name = "cosmic-greeter-config"
 version = "1.12.0"
 dependencies = [
  "cosmic-config",
+ "ron",
  "serde",
  "tracing",
 ]

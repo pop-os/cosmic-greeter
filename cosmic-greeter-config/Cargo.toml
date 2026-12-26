@@ -10,3 +10,6 @@ license = "GPL-3.0-only"
 cosmic-config.workspace = true
 tracing.workspace = true
 serde.workspace = true
+
+[dev-dependencies]
+ron.workspace = true
