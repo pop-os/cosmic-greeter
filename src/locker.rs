@@ -26,7 +26,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 use std::{env, fs, process};
-use tokio::sync::mpsc;
+use tokio::sync::{Notify, mpsc};
 use tokio::task;
 use tracing::level_filters::LevelFilter;
 use tracing::warn;
@@ -285,6 +285,10 @@ pub enum Message {
     Suspend,
     TimeAppletConfig(TimeAppletConfig),
     Error(String),
+    FaceFrame(widget::image::Handle),
+    FaceText(String),
+    FaceHide,
+    FaceWake,
     Lock,
     Unlock,
 }
@@ -324,9 +328,17 @@ pub struct App {
     inhibit_opt: Option<Arc<OwnedFd>>,
     value_tx_opt: Option<mpsc::Sender<String>>,
     authenticating: bool,
+    face_frame: Option<widget::image::Handle>,
+    face_text: String,
+    face_wake: Arc<Notify>,
 }
 
 impl App {
+    fn clear_face(&mut self) {
+        self.face_frame = None;
+        self.face_text.clear();
+    }
+
     fn menu(&self, surface_id: SurfaceId) -> Element<'_, Message> {
         let window_width = self
             .common
@@ -511,10 +523,32 @@ impl App {
 
             // Add top spacing for better visual appearance
             // Bottom of the password text input field should align with bottom of time widget
-            column = column.push(widget::space::vertical().height(Length::Fixed(space_height)));
+            // The face picture replaces the icon, the name and the 10px above them (10 + 78 + 28),
+            // so the password field stays in place. Nothing may get a height of 0: `Column::push` drops
+            // such elements, the widget tree is matched by position, and the password field would then
+            // get another widget's state and panic
+            const FACE_SIZE: f32 = 114.0;
+            let top_height = if self.face_frame.is_some() {
+                space_height - 9.0
+            } else {
+                space_height
+            };
+            column = column.push(widget::space::vertical().height(Length::Fixed(top_height)));
 
-            // Display user icon or empty transparent box
-            if let Some(icon_handle) = &self.flags.user_icon {
+            // Display face scan, user icon or empty transparent box
+            if let Some(face) = &self.face_frame {
+                column = column.push(
+                    widget::container(
+                        widget::image(face)
+                            .width(Length::Fixed(FACE_SIZE))
+                            .height(Length::Fixed(FACE_SIZE))
+                            .content_fit(iced::ContentFit::Fill),
+                    )
+                    .width(Length::Fill)
+                    .height(Length::Fixed(FACE_SIZE))
+                    .align_x(Alignment::Center),
+                );
+            } else if let Some(icon_handle) = &self.flags.user_icon {
                 column = column.push(
                     widget::container(
                         widget::image(icon_handle)
@@ -538,9 +572,16 @@ impl App {
                 );
             }
 
+            let name_height = if self.face_frame.is_some() {
+                Length::Fixed(1.0)
+            } else {
+                Length::Shrink
+            };
             column = column.push(
                 widget::container(widget::text::title4(&self.flags.user_data.full_name))
                     .width(Length::Fill)
+                    .height(name_height)
+                    .clip(true)
                     .align_x(Alignment::Center),
             );
 
@@ -620,7 +661,11 @@ impl App {
                     column = column.push(widget::text(""));
                 }
             } else {
-                column = column.push(widget::text(""));
+                column = column.push(
+                    widget::container(widget::text(self.face_text.as_str()))
+                        .width(Length::Fill)
+                        .align_x(Alignment::Center),
+                );
             }
 
             widget::container(column)
@@ -713,6 +758,9 @@ impl cosmic::Application for App {
             inhibit_opt: None,
             value_tx_opt: None,
             authenticating: false,
+            face_frame: None,
+            face_text: String::new(),
+            face_wake: Arc::new(Notify::new()),
         };
 
         let task = if cfg!(feature = "logind") && app.flags.logind_available {
@@ -917,6 +965,8 @@ impl cosmic::Application for App {
                     }
 
                     let username = self.flags.user_data.name.clone();
+                    self.clear_face();
+                    let face_wake = self.face_wake.clone();
                     let (locked_task, locked_handle) =
                         cosmic::task::stream(cosmic::iced::stream::channel(
                             16,
@@ -936,6 +986,21 @@ impl cosmic::Application for App {
 
                                             interval.tick().await;
                                         }
+                                    }
+                                };
+
+                                // Look for the user's face next to the password prompt
+                                let face_future = {
+                                    let mut output = msg_tx.clone();
+                                    async move {
+                                        let message =
+                                            if crate::face::scan(face_wake, output.clone()).await {
+                                                Message::Unlock
+                                            } else {
+                                                Message::FaceHide
+                                            };
+                                        let _ = output.send(cosmic::Action::App(message)).await;
+                                        futures::future::pending::<()>().await;
                                     }
                                 };
 
@@ -988,7 +1053,12 @@ impl cosmic::Application for App {
 
                                 futures::pin_mut!(heartbeat_future);
                                 futures::pin_mut!(pam_future);
-                                futures::future::select(heartbeat_future, pam_future).await;
+                                futures::pin_mut!(face_future);
+                                futures::future::select(
+                                    futures::future::select(heartbeat_future, face_future),
+                                    pam_future,
+                                )
+                                .await;
                             },
                         ))
                         .abortable();
@@ -1062,6 +1132,7 @@ impl cosmic::Application for App {
                     tracing::info!("session unlocked");
                     self.state = State::Unlocked;
                     self.common.prompt_opt = None;
+                    self.clear_face();
 
                     let mut commands = Vec::new();
                     for surface_id in self.common.surface_ids.values() {
@@ -1147,6 +1218,18 @@ impl cosmic::Application for App {
             Message::Error(error) => {
                 self.common.error_opt = Some(error);
                 self.authenticating = false;
+            }
+            Message::FaceFrame(frame) => {
+                if matches!(self.state, State::Locked { .. }) {
+                    self.face_frame = Some(frame);
+                }
+            }
+            Message::FaceText(text) => self.face_text = text,
+            Message::FaceHide => self.clear_face(),
+            Message::FaceWake => {
+                if matches!(self.state, State::Locked { .. }) {
+                    self.face_wake.notify_one();
+                }
             }
             Message::Lock => match self.state {
                 State::Unlocked => {
@@ -1235,9 +1318,22 @@ impl cosmic::Application for App {
     }
 
     fn subscription(&self) -> Subscription<Self::Message> {
-        let mut subscriptions = Vec::with_capacity(7);
+        let mut subscriptions = Vec::with_capacity(8);
 
         subscriptions.push(self.common.subscription().map(Message::from));
+
+        // Mouse, touch and keyboard activity wakes the face scanner
+        subscriptions.push(iced::event::listen_with(|event, _, _| {
+            matches!(
+                event,
+                iced::Event::Mouse(_)
+                    | iced::Event::Touch(_)
+                    | iced::Event::Keyboard(iced::keyboard::Event::KeyPressed { .. })
+            )
+            .then(crate::face::throttle)
+            .unwrap_or(false)
+            .then_some(Message::FaceWake)
+        }));
 
         struct BackgroundSubscription;
         subscriptions.push(
