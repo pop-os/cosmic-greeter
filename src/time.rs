@@ -16,7 +16,7 @@ use crate::platform::time::*;
 pub struct Time {
     locale: Locale,
     timezone: Option<TimeZone>,
-    now: jiff::Zoned,
+    now: jiff::ZonedDateTime,
 }
 
 impl Time {
@@ -47,7 +47,7 @@ impl Time {
         }
 
         let locale = get_local();
-        let now = jiff::Zoned::now();
+        let now = jiff::ZonedDateTime::now();
 
         Self {
             locale,
@@ -65,8 +65,8 @@ impl Time {
         self.now = self
             .timezone
             .as_ref()
-            .map(|tz| jiff::Timestamp::now().to_zoned(tz.clone()))
-            .unwrap_or_else(jiff::Zoned::now);
+            .map(|tz| jiff::Timestamp::now().to_zoned_datetime(tz.clone()))
+            .unwrap_or_else(jiff::ZonedDateTime::now);
     }
 
     pub fn format_date(&self) -> String {
@@ -130,7 +130,7 @@ pub fn tick() -> Task<()> {
 
             // Calculate a delta if we're ticking per minute to keep ticks stable
             // Based on i3status-rust
-            let current = jiff::Zoned::now().second() as u64 % 60;
+            let current = jiff::ZonedDateTime::now().second() as u64 % 60;
             if current != 0 {
                 timer.reset_after(time::Duration::from_secs(60 - current));
             }
