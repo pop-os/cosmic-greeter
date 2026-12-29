@@ -1,3 +1,4 @@
+use cosmic::iced::font::{Font, Weight};
 use cosmic::widget::{column, text};
 use cosmic::{Element, Task, style};
 use icu::datetime::input::DateTime;
@@ -100,6 +101,10 @@ impl Time {
                 .push(text::title2(self.format_date()).class(style::Text::Accent))
                 .push(
                     text(self.format_time(military_time))
+                        .font(Font {
+                            weight: Weight::Semibold,
+                            ..cosmic::font::default()
+                        })
                         .size(if military_time { 112. } else { 75. })
                         .class(style::Text::Accent),
                 ),
