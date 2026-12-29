@@ -6,7 +6,7 @@ use cosmic::app::{Core, Settings, Task};
 use cosmic::cctk::wayland_protocols::xdg::shell::client::xdg_positioner::Gravity;
 use cosmic::iced::core::text::{Ellipsize, EllipsizeHeightLimit};
 use cosmic::iced::event::wayland::{OutputEvent, SessionLockEvent};
-use cosmic::iced::futures::{self, SinkExt};
+use cosmic::iced::futures::{self, SinkExt, StreamExt};
 use cosmic::iced::platform_specific::shell::wayland::commands::session_lock::{
     destroy_lock_surface, lock, unlock,
 };
@@ -26,7 +26,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 use std::{env, fs, process};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 use tokio::task;
 use tracing::level_filters::LevelFilter;
 use tracing::warn;
@@ -37,6 +37,18 @@ use wayland_client::protocol::wl_output::WlOutput;
 
 use crate::common::{self, Common, DEFAULT_MENU_ITEM_HEIGHT, MAX_WIDTH};
 use crate::fl;
+use crate::fprintd::{self, FingerprintEvent};
+
+const PAM_PASSWORD_SERVICE: &str = "cosmic-greeter-password";
+const PAM_FALLBACK_SERVICE: &str = "cosmic-greeter";
+
+fn pam_service_name() -> &'static str {
+    if std::path::Path::new("/etc/pam.d/cosmic-greeter-password").exists() {
+        PAM_PASSWORD_SERVICE
+    } else {
+        PAM_FALLBACK_SERVICE
+    }
+}
 
 /// Minimum time duration of a PAM attempt.
 ///
@@ -132,20 +144,37 @@ fn pam_error_to_message(error: &pam_client::Error) -> String {
     }
 }
 
-pub fn pam_thread(username: String, conversation: Conversation) -> Result<(), pam_client::Error> {
+pub fn pam_thread(
+    service: &'static str,
+    username: String,
+    conversation: Conversation,
+) -> Result<(), pam_client::Error> {
     //TODO: send errors to GUI, restart process
 
     // Create PAM context
-    let mut context = pam_client::Context::new("cosmic-greeter", Some(&username), conversation)?;
+    let mut context = pam_client::Context::new(service, Some(&username), conversation)?;
 
-    // Authenticate the user (ask for password, 2nd-factor token, fingerprint, etc.)
-    tracing::info!("authenticate");
+    // Authenticate the user (ask for password, 2nd-factor token, etc.)
+    tracing::info!("authenticate ({service})");
     context.authenticate(pam_client::Flag::NONE)?;
 
     // Validate the account (is not locked, expired, etc.)
     tracing::info!("acct_mgmt");
     context.acct_mgmt(pam_client::Flag::NONE)?;
 
+    Ok(())
+}
+
+/// Validates account state (not locked/expired) after `fprintd` already
+/// verified the user's biometric identity.
+pub fn pam_acct_mgmt_only(
+    service: &'static str,
+    username: String,
+    conversation: Conversation,
+) -> Result<(), pam_client::Error> {
+    let mut context = pam_client::Context::new(service, Some(&username), conversation)?;
+    tracing::info!("acct_mgmt after fingerprint match ({service})");
+    context.acct_mgmt(pam_client::Flag::NONE)?;
     Ok(())
 }
 
@@ -285,6 +314,7 @@ pub enum Message {
     Suspend,
     TimeAppletConfig(TimeAppletConfig),
     Error(String),
+    Fingerprint(FingerprintEvent),
     Lock,
     Unlock,
 }
@@ -324,6 +354,8 @@ pub struct App {
     inhibit_opt: Option<Arc<OwnedFd>>,
     value_tx_opt: Option<mpsc::Sender<String>>,
     authenticating: bool,
+    fingerprint_event: Option<FingerprintEvent>,
+    fp_cancel_tx: Option<watch::Sender<bool>>,
 }
 
 impl App {
@@ -588,8 +620,6 @@ impl App {
 
                         if self.common.caps_lock && !self.authenticating {
                             column = column.push(widget::text(fl!("caps-lock")));
-                        } else if self.common.error_opt.is_none() {
-                            column = column.push(widget::text(""));
                         }
                     }
                     None => {
@@ -598,7 +628,8 @@ impl App {
                 }
             }
 
-            // Show either authenticating message or error message in the same location
+            // Show authenticating spinner, error message, or subtle fingerprint hint
+            // directly underneath the password input without extra blank spacers.
             if self.authenticating {
                 column = column.push(
                     widget::container(
@@ -613,11 +644,96 @@ impl App {
                 );
             } else if let Some(error) = &self.common.error_opt {
                 column = column.push(
-                    widget::text(error)
-                        .class(theme::Text::Color(iced::Color::from_rgb(1.0, 0.0, 0.0))),
+                    widget::container(
+                        widget::text::caption(error.as_str()).class(theme::Text::Custom(
+                            |theme| iced::widget::text::Style {
+                                color: Some(theme.cosmic().destructive_text_color().into()),
+                                ..Default::default()
+                            },
+                        )),
+                    )
+                    .width(Length::Fill)
+                    .align_x(Alignment::Center),
                 );
-                if !self.common.caps_lock {
-                    column = column.push(widget::text(""));
+            } else if let Some(fp_ev) = &self.fingerprint_event {
+                let muted_text = |theme: &cosmic::Theme| {
+                    let mut c: iced::Color =
+                        theme.cosmic().background(theme.transparent).on.into();
+                    c.a = 0.65;
+                    iced::widget::text::Style {
+                        color: Some(c),
+                        ..Default::default()
+                    }
+                };
+                let warning_text = |theme: &cosmic::Theme| iced::widget::text::Style {
+                    color: Some(theme.cosmic().warning_text_color().into()),
+                    ..Default::default()
+                };
+                let destructive_text = |theme: &cosmic::Theme| iced::widget::text::Style {
+                    color: Some(theme.cosmic().destructive_text_color().into()),
+                    ..Default::default()
+                };
+
+                let (label, text_style, icon_style): (
+                    String,
+                    fn(&cosmic::Theme) -> iced::widget::text::Style,
+                    Option<theme::Svg>,
+                ) = match fp_ev {
+                    FingerprintEvent::Ready => (
+                        fl!("fingerprint-prompt"),
+                        muted_text,
+                        Some(theme::Svg::custom(|theme| {
+                            let mut c: iced::Color =
+                                theme.cosmic().background(theme.transparent).on.into();
+                            c.a = 0.65;
+                            cosmic::widget::svg::Style { color: Some(c) }
+                        })),
+                    ),
+                    FingerprintEvent::Retry => (
+                        fl!("fingerprint-retry"),
+                        warning_text,
+                        Some(theme::Svg::custom(|theme| cosmic::widget::svg::Style {
+                            color: Some(theme.cosmic().warning_text_color().into()),
+                        })),
+                    ),
+                    FingerprintEvent::NoMatch { remaining } => {
+                        let remaining: u32 = *remaining;
+                        (
+                            fl!("fingerprint-no-match", remaining = remaining),
+                            warning_text,
+                            Some(theme::Svg::custom(|theme| cosmic::widget::svg::Style {
+                                color: Some(theme.cosmic().warning_text_color().into()),
+                            })),
+                        )
+                    }
+                    FingerprintEvent::LockedOut => {
+                        (fl!("fingerprint-locked-out"), destructive_text, None)
+                    }
+                    FingerprintEvent::Unavailable | FingerprintEvent::Matched => {
+                        (String::new(), muted_text, None)
+                    }
+                };
+
+                if !label.is_empty() {
+                    let mut row = widget::row::with_capacity(2)
+                        .spacing(6.0)
+                        .align_y(Alignment::Center);
+                    if let Some(svg_class) = icon_style {
+                        row = row.push(
+                            widget::icon::from_name("auth-fingerprint-symbolic")
+                                .size(14)
+                                .icon()
+                                .class(svg_class),
+                        );
+                    }
+                    row = row.push(
+                        widget::text::caption(label).class(theme::Text::Custom(text_style)),
+                    );
+                    column = column.push(
+                        widget::container(row)
+                            .width(Length::Fill)
+                            .align_x(Alignment::Center),
+                    );
                 }
             } else {
                 column = column.push(widget::text(""));
@@ -713,6 +829,8 @@ impl cosmic::Application for App {
             inhibit_opt: None,
             value_tx_opt: None,
             authenticating: false,
+            fingerprint_event: None,
+            fp_cancel_tx: None,
         };
 
         let task = if cfg!(feature = "logind") && app.flags.logind_available {
@@ -917,10 +1035,21 @@ impl cosmic::Application for App {
                     }
 
                     let username = self.flags.user_data.name.clone();
+                    let pam_service = pam_service_name();
+                    let (greeter_cfg, _) = cosmic_greeter_config::Config::load();
+                    let fp_enabled = greeter_cfg.fingerprint_unlock
+                        && greeter_cfg.fingerprint_max_tries > 0;
+                    let fp_max_tries = greeter_cfg.fingerprint_max_tries;
+                    let (fp_cancel_tx, fp_cancel_rx) = watch::channel(false);
+                    if let Some(old_tx) = self.fp_cancel_tx.replace(fp_cancel_tx) {
+                        let _ = old_tx.send(true);
+                    }
+                    self.fingerprint_event = None;
+
                     let (locked_task, locked_handle) =
                         cosmic::task::stream(cosmic::iced::stream::channel(
                             16,
-                            |mut msg_tx: futures::channel::mpsc::Sender<_>| async move {
+                            move |mut msg_tx: futures::channel::mpsc::Sender<_>| async move {
                                 // Send heartbeat once a second to update time.
                                 let heartbeat_future = {
                                     let mut output = msg_tx.clone();
@@ -939,6 +1068,77 @@ impl cosmic::Application for App {
                                     }
                                 };
 
+                                let fp_future = {
+                                    let username = username.clone();
+                                    let mut msg_tx = msg_tx.clone();
+                                    async move {
+                                        if !fp_enabled {
+                                            return;
+                                        }
+                                        let (fp_tx, mut fp_rx) =
+                                            futures::channel::mpsc::channel(16);
+                                        let verifier = tokio::spawn(fprintd::run_fingerprint_verify(
+                                            username.clone(),
+                                            fp_max_tries,
+                                            fp_cancel_rx,
+                                            fp_tx,
+                                        ));
+
+                                        while let Some(ev) = fp_rx.next().await {
+                                            let matched = ev == FingerprintEvent::Matched;
+                                            let _ = msg_tx
+                                                .send(cosmic::Action::App(Message::Fingerprint(ev)))
+                                                .await;
+                                            if matched {
+                                                let acct_user = username.clone();
+                                                let acct_tx = msg_tx.clone();
+                                                let (_dummy_tx, dummy_rx) = mpsc::channel(1);
+                                                let acct_res = task::spawn_blocking(move || {
+                                                    pam_acct_mgmt_only(
+                                                        pam_service,
+                                                        acct_user,
+                                                        Conversation {
+                                                            msg_tx: acct_tx,
+                                                            value_rx: dummy_rx,
+                                                        },
+                                                    )
+                                                })
+                                                .await
+                                                .unwrap();
+
+                                                match acct_res {
+                                                    Ok(()) => {
+                                                        tracing::info!(
+                                                            "successfully authenticated via fingerprint"
+                                                        );
+                                                        let _ = msg_tx
+                                                            .send(cosmic::Action::App(
+                                                                Message::Unlock,
+                                                            ))
+                                                            .await;
+                                                    }
+                                                    Err(err) => {
+                                                        tracing::warn!(
+                                                            "fingerprint acct_mgmt error: {}",
+                                                            err
+                                                        );
+                                                        let _ = msg_tx
+                                                            .send(cosmic::Action::App(
+                                                                Message::Error(
+                                                                    pam_error_to_message(&err),
+                                                                ),
+                                                            ))
+                                                            .await;
+                                                    }
+                                                }
+                                                break;
+                                            }
+                                        }
+
+                                        let _ = verifier.await;
+                                    }
+                                };
+
                                 let pam_future = async {
                                     loop {
                                         let attempt_start = tokio::time::Instant::now();
@@ -953,6 +1153,7 @@ impl cosmic::Application for App {
                                             let msg_tx = msg_tx.clone();
                                             task::spawn_blocking(move || {
                                                 pam_thread(
+                                                    pam_service,
                                                     username,
                                                     Conversation { msg_tx, value_rx },
                                                 )
@@ -986,9 +1187,13 @@ impl cosmic::Application for App {
                                     }
                                 };
 
+                                let auth_future = async {
+                                    futures::join!(pam_future, fp_future);
+                                };
+
                                 futures::pin_mut!(heartbeat_future);
-                                futures::pin_mut!(pam_future);
-                                futures::future::select(heartbeat_future, pam_future).await;
+                                futures::pin_mut!(auth_future);
+                                futures::future::select(heartbeat_future, auth_future).await;
                             },
                         ))
                         .abortable();
@@ -1060,6 +1265,10 @@ impl cosmic::Application for App {
                 }
                 SessionLockEvent::Unlocked => {
                     tracing::info!("session unlocked");
+                    if let Some(cancel_tx) = self.fp_cancel_tx.take() {
+                        let _ = cancel_tx.send(true);
+                    }
+                    self.fingerprint_event = None;
                     self.state = State::Unlocked;
                     self.common.prompt_opt = None;
 
@@ -1148,12 +1357,19 @@ impl cosmic::Application for App {
                 self.common.error_opt = Some(error);
                 self.authenticating = false;
             }
+            Message::Fingerprint(event) => {
+                self.fingerprint_event = match event {
+                    FingerprintEvent::Unavailable | FingerprintEvent::Matched => None,
+                    other => Some(other),
+                };
+            }
             Message::Lock => match self.state {
                 State::Unlocked => {
                     tracing::info!("session locking");
                     self.state = State::Locking;
                     // Clear errors
                     self.common.error_opt = None;
+                    self.fingerprint_event = None;
                     // Clear value_tx
                     self.value_tx_opt = None;
                     // Reset authenticating state
@@ -1179,6 +1395,11 @@ impl cosmic::Application for App {
                     State::Locked { .. } => {
                         tracing::info!("sessing unlocking");
                         self.state = State::Unlocking;
+                        // Stop fingerprint verifier and release reader
+                        if let Some(cancel_tx) = self.fp_cancel_tx.take() {
+                            let _ = cancel_tx.send(true);
+                        }
+                        self.fingerprint_event = None;
                         // Clear errors
                         self.common.error_opt = None;
                         // Clear value_tx
