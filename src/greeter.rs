@@ -1126,6 +1126,11 @@ impl App {
         if let Err(err) = handler.set("keyboard_config", &user_data.keyboard_config) {
             tracing::error!("failed to set keyboard_config: {err}");
         }
+        if let Some(xkb_config) = &user_data.xkb_config_opt {
+            if let Err(err) = handler.set("xkb_config", xkb_config) {
+                tracing::error!("failed to set xkb_config: {err}");
+            }
+        }
     }
     
     fn update_user_data(&mut self) -> Task<Message> {
